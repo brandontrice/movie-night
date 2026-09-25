@@ -1,6 +1,6 @@
 import { useEffect, useRef } from 'react'
 import { sized } from './lib/images'
-import { timeAgo, dayKey, dayLabel } from './lib/time'
+import { timeOfDay, dayKey, dayLabel } from './lib/time'
 
 const TYPES = ['movie', 'show', 'album']
 const PLURAL = { all: 'everything', movie: 'movies', show: 'shows', album: 'albums' }
@@ -51,7 +51,8 @@ function ShelfRow({ r, fresh, forWhom, onOpen }) {
             {forWhom && <span className="for" style={{ '--c': forWhom.color }}>{forWhom.label}</span>}
           </span>
         </span>
-        <span className="shelf-when">{timeAgo(added(r))}</span>
+        {/* the heading above already says the day, so the row gives the time: "1:28 pm" */}
+        <span className="shelf-when">{timeOfDay(added(r))}</span>
       </button>
       {r.play_url
         ? <a className="shelf-play" href={r.play_url} target="_blank" rel="noreferrer" aria-label={`play ${r.title}`}>play</a>

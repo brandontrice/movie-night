@@ -31,10 +31,6 @@ export const SHOTS = [
   ['scrolled', 'scrolled', '', 'marquee tucked into its compact sticky form'],
   ['greeting', 'greeting', '', 'since you were last here'],
   ['arrival-toast', 'arrival-toast', '', 'something lands while the page is open'],
-  ['sheet-movie', 'sheet-movie', '', 'detail sheet: a movie on the shelf'],
-  ['sheet-album', 'sheet-album', '', 'detail sheet: an album (no extra details)'],
-  ['sheet-request', 'sheet-request', 'as=cate', 'detail sheet: a request still in line'],
-  ['sheet-loading', 'sheet-loading', 'as=cate&details=slow', 'detail sheet: details loading'],
   ['line', 'line', '', "the line, brandon's view: every stub he can act on has a ... button"],
   ['line-cate', 'line', 'as=cate', "the line, cate's view: ... only on her own stubs"],
   ['tray-open', 'tray-open', '', 'a tray open under the first stub (opening it is safe; its buttons are never pressed)'],
@@ -45,13 +41,25 @@ export const SHOTS = [
   ['tray-last', 'tray-last', 'seen=now&line=long', 'the tray on the last stub of a full sidebar. STRESS FIXTURE. checks both buttons are reachable', [{ w: 1366, h: 768, scale: 1, mobile: false }, { w: 1440, h: 900, scale: 1, mobile: false }]],
   ['tray-last-collapsed', 'tray-last', 'seen=now&expand=0', 'the real line as it loads, tray opened on its last stub: where it fits it sticks; where the tray tips it over it has to let go and stay reachable', [{ w: 1366, h: 768, scale: 1, mobile: false }, { w: 1440, h: 900, scale: 1, mobile: false }, { w: 1440, h: 820, scale: 1, mobile: false, tag: '1440x820' }, { w: 1680, h: 1050, scale: 1, mobile: false }]],
   ['tray-last-real', 'tray-last', 'seen=now', 'the tray on the last stub of the real line, every column opened', [{ w: 1366, h: 768, scale: 1, mobile: false }, { w: 1440, h: 900, scale: 1, mobile: false }]],
+  ['sheet-movie-shelf', 'sheet-movie-shelf', 'seen=now', 'the sheet: a movie, opened from the shelf'],
+  ['sheet-movie-line', 'sheet-movie-line', 'seen=now', "the sheet: a movie, opened from the line (brandon: imported and nevermind)"],
+  ['sheet-show-shelf', 'sheet-show-shelf', 'seen=now', 'the sheet: a show from the shelf ("created by"; tmdb gives no episode runtime for this one)'],
+  ['sheet-show-line', 'sheet-show-line', 'seen=now', 'the sheet: a show from the line ("created by", "42 min episodes")'],
+  ['sheet-album-shelf', 'sheet-album-shelf', 'seen=now', 'the sheet: the one album with details (it came in by request), from the shelf: tracklist'],
+  ['sheet-album-plain', 'sheet-album-plain', 'seen=now', 'the sheet: a typical shelf album, no musicbrainz id, so no extra details'],
+  ['sheet-album-line', 'sheet-album-line', 'seen=now&albumline=1', 'the sheet: an album opened from the line. STRESS FIXTURE: no album waits in the real line, so the requested one is shown waiting'],
+  ['sheet-album-end', 'sheet-album-end', 'seen=now', 'the album sheet scrolled to its foot: the tracklist total and the pinned actions'],
+  ['sheet-cate', 'sheet-show-line', 'seen=now&as=cate', "cate's view of her own request: nevermind only"],
+  ['sheet-loading', 'sheet-loading', 'seen=now&details=slow', 'the sheet while its details load'],
+  ['sheet-failed', 'sheet-failed', 'seen=now&details=fail', "the details failed: couldn't load the details, try again"],
+  ['sheet-confirm', 'sheet-confirm', 'seen=now', 'the confirm in the sheet: opened, 5s, measured, keep it, opened again (sure? never pressed)'],
+  ['tray-confirm', 'tray-confirm', 'seen=now', 'the same check in the line\'s tray'],
   ['form-empty', 'form-empty', '', 'request form, fresh'],
   ['form-loading', 'form-loading', 'lookup=slow', 'request form: looking'],
   ['form-results', 'form-results', '', 'request form: results'],
   ['form-owned', 'form-owned', '', 'request form: already on the shelf'],
   ['form-album', 'form-album', '', 'request form: albums'],
   ['form-nomatch', 'form-nomatch', '', 'request form: no matches'],
-  ['form-added', 'form-added', '', 'request form: added toast'],
   ['shelf-nomatch', 'shelf-nomatch', '', 'shelf search with nothing matching: says so, offers clear search'],
   ['shelf', 'shelf', '', 'the shelf: tools, then the program grouped by the day each title arrived'],
   ['shelf-lit', 'shelf', 'seen=7d', 'last visit a week ago: everything since is lit gold (the only gold on the shelf)'],
@@ -150,8 +158,11 @@ async function shoot([name, scene, extra], vp, { expectBlocked = 0 } = {}) {
     ready = (await send('Runtime.evaluate', { expression: 'window.__ready || null', returnByValue: true })).result.value
   }
   const note = (await send('Runtime.evaluate', { expression: 'window.__note || null', returnByValue: true })).result.value
+  // hard rule, stub layer: any write the app attempted (insert, update, delete, a writing function, sign out) fails the run
+  const writes = (await send('Runtime.evaluate', { expression: 'window.__writes || []', returnByValue: true })).result.value
+  if (!expectBlocked && writes.length && ready === 'ok') ready = `error: the app attempted a write: ${writes.join(', ')}`
   if (expectBlocked) ready = ready === 'ok' && blocked.length === expectBlocked ? 'ok' : `error: expected ${expectBlocked} blocked write(s), saw ${blocked.length} (${ready})`
-  else if (blocked.length) ready = `error: blocked a write: ${blocked[0]}`
+  else if (blocked.length) ready = `error: a write request left the page and was blocked: ${blocked[0]}`
   // a scene can ask for the mouse to rest somewhere (hover only; a move is not a click)
   const hover = (await send('Runtime.evaluate', { expression: 'window.__hover || null', returnByValue: true })).result.value
   if (hover) { await send('Input.dispatchMouseEvent', { type: 'mouseMoved', x: hover.x, y: hover.y }); await sleep(400) }
@@ -170,9 +181,9 @@ async function shoot([name, scene, extra], vp, { expectBlocked = 0 } = {}) {
 }
 
 // the read-only guards have to prove themselves before any picture is taken
-const { ready: test } = await shoot(['selftest', 'selftest', ''], WIDTHS[0], { expectBlocked: 1 })
+const { ready: test } = await shoot(['selftest', 'selftest', ''], WIDTHS[0], { expectBlocked: 2 })
 if (test !== 'ok') { console.log(`selftest failed, nothing shot: ${test}`); chrome.kill(); server.close(); process.exit(1) }
-console.log('selftest ok: driver, click listener, stub client and browser all refuse writes')
+console.log('selftest ok: driver, click listener, stub client (writes refused and recorded) and browser (database and function writes blocked) all hold')
 
 mkdirSync(OUT, { recursive: true })
 const list = only.length ? SHOTS.filter((s) => only.includes(s[0])) : SHOTS

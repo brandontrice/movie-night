@@ -1,10 +1,10 @@
-import { useEffect, useMemo, useRef, useState } from 'react'
+import { useCallback, useEffect, useEffectEvent, useMemo, useRef, useState } from 'react'
 import { supabase } from './lib/supabase'
 import { art, sized } from './lib/images'
 import PosterCase, { CaseSkeletons } from './PosterCase'
 import LineStub, { StubSkeletons } from './LineStub'
 import { ShelfTools, ShelfList, ShelfSkeleton } from './Shelf'
-import { timeAgo } from './lib/time'
+import Sheet from './Sheet'
 import { useMedia } from './lib/useMedia'
 
 const ADMIN_EMAIL = (import.meta.env.VITE_ADMIN_EMAIL || '').toLowerCase()
@@ -15,13 +15,6 @@ const store = {
   set: (k, v) => { try { localStorage.setItem(k, v) } catch { /* nothing to remember with */ } },
 }
 
-const READY = { movie: 'ready to watch', show: 'ready to watch', album: 'ready to listen' }
-const TRAIL = {
-  requested: (who) => `${who} asked for it`,
-  grabbed: (who) => `${who} grabbed it`,
-  imported: (who, r) => READY[r.type],
-  watched: (who) => `${who} watched it`,
-}
 
 // the numbers under the sign: what's waiting, then what's on the shelf by type.
 // two groups so a phone can stack them as two whole lines; the dots between bits are drawn by css,
@@ -211,18 +204,24 @@ function Feed({ session }) {
   const [rowsLoaded, setRowsLoaded] = useState(false)
   const [rowsError, setRowsError] = useState(false)
   const detailCache = useRef({})
-  const seen = useRef(null)
+  // the rows that were already there on first load: anything not in it arrived while you were here (and tears in)
+  const [firstIds, setFirstIds] = useState(null)
+  // one moment per visit for every cutoff (90 days on the shelf, 7 for arrivals), not a clock read during render
+  const [visitStart] = useState(() => Date.now())
   const prevStatus = useRef({})
 
-  async function load() {
-    const [r, e] = await Promise.all([
+  // written as a promise chain: every state update below happens when the reads resolve, never during an effect
+  function load() {
+    return Promise.all([
       supabase.from('media_requests').select('*').order('created_at', { ascending: false }),
       supabase.from('media_events').select('*').order('at'),
-    ])
+    ]).then(([r, e]) => applyRows(r, e))
+  }
+  function applyRows(r, e) {
     if (r.error) { setRowsError(true); setRowsLoaded(true); return }
     setRowsError(false)
     const list = r.data || []
-    if (seen.current === null) seen.current = new Set(list.map((x) => x.id))
+    setFirstIds((f) => f ?? new Set(list.map((x) => x.id)))
     const changed = {}
     for (const x of list) {
       const was = prevStatus.current[x.id]
@@ -249,18 +248,20 @@ function Feed({ session }) {
   }
   function retryLibrary() { setLibError(false); setLibLoaded(false); loadLibrary() }
 
+  const refreshLibrary = useEffectEvent(() => loadLibrary())
+  const refreshRows = useEffectEvent(() => load())
   useEffect(() => {
-    loadLibrary()
+    refreshLibrary()
     supabase.from('profiles').select('*').then(({ data }) => {
       const map = {}
       for (const p of data || []) map[p.user_id] = p
       setProfiles(map)
     })
-    load()
+    refreshRows()
     const ch = supabase
       .channel('movie-night')
-      .on('postgres_changes', { event: '*', schema: 'public', table: 'media_requests' }, load)
-      .on('postgres_changes', { event: '*', schema: 'public', table: 'media_events' }, load)
+      .on('postgres_changes', { event: '*', schema: 'public', table: 'media_requests' }, () => refreshRows())
+      .on('postgres_changes', { event: '*', schema: 'public', table: 'media_events' }, () => refreshRows())
       .subscribe()
     return () => supabase.removeChannel(ch)
   }, [])
@@ -299,24 +300,24 @@ function Feed({ session }) {
     return railAll ? picks : picks.slice(0, picksN)
   }, [unwatched, watchable, roll, railAll, picksN])
   const shelf = useMemo(() => {
-    const cutoff = Date.now() - NINETY_DAYS
+    const cutoff = visitStart - NINETY_DAYS
     const q = shelfQ.trim().toLowerCase()
     return ready.filter((r) =>
       (shelfType === 'all' || r.type === shelfType) &&
       (shelfOlder || new Date(r.imported_at || r.created_at).getTime() >= cutoff) &&
       (!q || r.title.toLowerCase().includes(q) || (r.artist || '').toLowerCase().includes(q))
     )
-  }, [ready, shelfQ, shelfType, shelfOlder])
+  }, [ready, shelfQ, shelfType, shelfOlder, visitStart])
   const typeCounts = useMemo(() => {
-    const cutoff = Date.now() - NINETY_DAYS
+    const cutoff = visitStart - NINETY_DAYS
     const n = { all: 0, movie: 0, show: 0, album: 0 }
     for (const r of ready) if (shelfOlder || new Date(r.imported_at || r.created_at).getTime() >= cutoff) { n.all++; n[r.type]++ }
     return n
-  }, [ready, shelfOlder])
+  }, [ready, shelfOlder, visitStart])
   const olderCount = useMemo(() => {
-    const cutoff = Date.now() - NINETY_DAYS
+    const cutoff = visitStart - NINETY_DAYS
     return ready.filter((r) => new Date(r.imported_at || r.created_at).getTime() < cutoff).length
-  }, [ready])
+  }, [ready, visitStart])
 
   // pulling a ticket: only while it's still just requested, only your own (brandon can pull any)
   const [pulling, setPulling] = useState({})
@@ -351,7 +352,7 @@ function Feed({ session }) {
   // something scanned straight into jellyfin or navidrome never went through a request, so no event names who did it.
   // only brandon imports, so credit him: his own id when he's the one looking, otherwise whoever the last import was credited to.
   const adder = isAdmin ? session.user.id : [...events].reverse().find((ev) => ev.event === 'imported')?.actor || null
-  const arrivals = useArrivals(events, rows, ready, adder)
+  const arrivals = useArrivals(events, rows, ready, adder, visitStart)
   const [leaving, setLeaving] = useState({})
   const prevPending = useRef(null)
   useEffect(() => {
@@ -374,9 +375,9 @@ function Feed({ session }) {
     return Object.keys(by).sort((a, b) => (a === adder) - (b === adder)).map((uid) => ({ uid, rows: by[uid] }))
   }, [pending, leaving, adder])
   // the mark you last left. frozen for this visit so the shelf stays lit while you look; advanced when you dismiss the greeting
-  const seenAtMount = useRef(store.get(SEEN_KEY) || '')
-  const isFresh = (a) => !seenAtMount.current || a.at > seenAtMount.current
-  const freshKeys = useMemo(() => new Set(arrivals.filter(isFresh).map((a) => a.row.id)), [arrivals])
+  const [seenAtMount] = useState(() => store.get(SEEN_KEY) || '')
+  const isFresh = useCallback((a) => !seenAtMount || a.at > seenAtMount, [seenAtMount])
+  const freshKeys = useMemo(() => new Set(arrivals.filter(isFresh).map((a) => a.row.id)), [arrivals, isFresh])
   const openRow = open ? (open.fromLibrary ? ready.find((r) => r.id === open.id) || open : rows.find((r) => r.id === open.id) || open) : null
 
   // the line sidebar (desktop) only sticks when all of it fits between the compact sign and the request button.
@@ -385,8 +386,7 @@ function Feed({ session }) {
   const lineSticks = useFitsBelowSign(lineRef)
 
   // rows that turned up after the first load get the tear-in; each id only ever gets it once
-  const newIds = useMemo(() => new Set(seen.current ? pending.filter((r) => !seen.current.has(r.id)).map((r) => r.id) : []), [pending])
-  useEffect(() => { for (const id of newIds) seen.current?.add(id) }, [newIds])
+  const newIds = useMemo(() => new Set(firstIds ? pending.filter((r) => !firstIds.has(r.id)).map((r) => r.id) : []), [pending, firstIds])
 
   return (
     <main className="queue">
@@ -536,9 +536,9 @@ function Feed({ session }) {
           </section>
       </div>
 
-      <Greeting arrivals={arrivals} isFresh={isFresh} loaded={rowsLoaded && libLoaded} who={who} profiles={profiles} me={session.user.id} onOpen={(r) => setOpen(r)} />
+      {rowsLoaded && libLoaded && <Greeting arrivals={arrivals} isFresh={isFresh} loaded who={who} profiles={profiles} me={session.user.id} onOpen={(r) => setOpen(r)} />}
 
-      {!adding && (
+      {!adding && !openRow && (
         <button className="fab" onClick={openForm} aria-label="request something">
           <span className="plus">+</span> request
         </button>
@@ -550,7 +550,7 @@ function Feed({ session }) {
           trail={trailFor[openRow.request_id || openRow.id] || []}
           who={who}
           cache={detailCache}
-          isAdmin={isAdmin}
+          isAdmin={isAdmin && openRow.status !== 'imported'}
           scanning={!!scanning[openRow.id]}
           missed={!!missed[openRow.id]}
           onImported={() => markImported(openRow.id)}
@@ -597,9 +597,9 @@ const SEEN_KEY = 'movie-night:reel-seen'
 /* what landed recently, who put it there, and when. two sources, one list: the request trail (media_events, event = imported)
    knows the moment reconcile or a scan flipped a request, and the servers themselves (the shelf function) know about
    anything dropped in without a request. rows carry the shelf item when there is one so posters and play links come along. */
-function useArrivals(events, rows, ready, adder) {
+function useArrivals(events, rows, ready, adder, now) {
   return useMemo(() => {
-    const cutoff = Date.now() - REEL_DAYS
+    const cutoff = now - REEL_DAYS
     const byId = Object.fromEntries(rows.map((r) => [r.id, r]))
     const byLib = Object.fromEntries(ready.filter((r) => r.library_item_id).map((r) => [r.library_item_id, r]))
     const out = []
@@ -617,24 +617,19 @@ function useArrivals(events, rows, ready, adder) {
       out.push({ id: `lib:${r.library_item_id}`, key: r.library_item_id, at: r.added_at, actor: adder, row: r })
     }
     return out.sort((a, b) => new Date(b.at) - new Date(a.at))
-  }, [events, rows, ready, adder])
+  }, [events, rows, ready, adder, now])
 }
 
 /* the greeting: once, on load, if anything landed since you were last here, a stub that says so and lists it.
    "got it" (or tapping away) moves the mark. plus toasts for anything that lands while the page is open. */
 function Greeting({ arrivals, isFresh, loaded, who, profiles, me, onOpen }) {
-  const [show, setShow] = useState(false)
+  // this mounts once the line and the shelf have both loaded, so the first render is the moment to decide:
+  // greet only if something landed since the last visit, and only this once
+  const [show, setShow] = useState(() => arrivals.some(isFresh))
   const [toasts, setToasts] = useState([])
   const known = useRef(null)
-  const greeted = useRef(false)
 
   const fresh = arrivals.filter(isFresh)
-
-  useEffect(() => {
-    if (greeted.current || !loaded) return
-    greeted.current = true
-    if (fresh.length > 0) setShow(true)
-  }, [loaded, fresh.length])
 
   // toast anything that arrives after first load
   useEffect(() => {
@@ -648,6 +643,7 @@ function Greeting({ arrivals, isFresh, loaded, who, profiles, me, onOpen }) {
     for (const n of newOnes) setTimeout(() => setToasts((t) => t.filter((x) => x.id !== n.id)), 7000)
   }, [arrivals, loaded])
 
+  const onEscape = useEffectEvent(() => dismiss())
   function dismiss() {
     store.set(SEEN_KEY, arrivals[0]?.at || new Date().toISOString())
     setShow(false)
@@ -657,7 +653,7 @@ function Greeting({ arrivals, isFresh, loaded, who, profiles, me, onOpen }) {
   // body plus a greeting taller than the visible screen left "got it" under safari's toolbar with no way out)
   useEffect(() => {
     if (!show) return
-    const onKey = (e) => e.key === 'Escape' && dismiss()
+    const onKey = (e) => e.key === 'Escape' && onEscape()
     window.addEventListener('keydown', onKey)
     return () => window.removeEventListener('keydown', onKey)
   }, [show])
@@ -737,99 +733,7 @@ function Greeting({ arrivals, isFresh, loaded, who, profiles, me, onOpen }) {
   )
 }
 
-function Sheet({ row, trail, who, cache, isAdmin, scanning, missed, onImported, canPull, pulling, onAskPull, onKeep, onPull, onClose }) {
-  const [d, setD] = useState(cache.current[row.id] ?? null)
-  const [failed, setFailed] = useState(false)
-
-  useEffect(() => {
-    const onKey = (e) => e.key === 'Escape' && onClose()
-    window.addEventListener('keydown', onKey)
-    document.body.style.overflow = 'hidden'
-    return () => { window.removeEventListener('keydown', onKey); document.body.style.overflow = '' }
-  }, [onClose])
-
-  useEffect(() => {
-    if (d || !row.external_id) return
-    supabase.functions.invoke('details', { body: { type: row.type, external_id: row.external_id } }).then(({ data, error }) => {
-      if (error || !data || data.error) return setFailed(true)
-      cache.current[row.id] = data
-      setD(data)
-    })
-  }, [row.id])
-
-  const metaBits = d ? [
-    d.year,
-    d.runtime ? `${d.runtime} min` : null,
-    d.seasons ? `${d.seasons} season${d.seasons === 1 ? '' : 's'}` : null,
-    d.rating,
-    d.score ? `${d.score}/10` : null,
-    d.label,
-  ].filter(Boolean) : []
-
-  return (
-    <div className="sheet-wrap" onClick={onClose}>
-      <section className="sheet" role="dialog" aria-modal="true" onClick={(e) => e.stopPropagation()}>
-        <div className="sheet-hero" style={d?.backdrop_url ? { backgroundImage: `url(${d.backdrop_url})` } : undefined}>
-          <button className="sheet-close" onClick={onClose} aria-label="close">close</button>
-          {(d?.poster_url || row.poster_url) && <img className="sheet-poster" src={sized(d?.poster_url || row.poster_url, 300)} alt="" width="92" height="138" decoding="async" onError={(e) => (e.currentTarget.style.display = 'none')} />}
-          <div className="sheet-titles">
-            <h2>{row.title}</h2>
-            {row.artist && <div className="sheet-sub">{row.artist}</div>}
-            {d?.tagline && <div className="sheet-tag">{d.tagline}</div>}
-          </div>
-        </div>
-
-        <div className="sheet-body">
-          {metaBits.length > 0 && <p className="sheet-meta">{metaBits.join(' / ')}</p>}
-          {d?.genres?.length > 0 && (
-            <div className="chips small">{d.genres.map((g) => <span key={g} className="chip static">{g}</span>)}</div>
-          )}
-          {d?.overview && <p className="sheet-overview">{d.overview}</p>}
-          {d?.director && row.type !== 'album' && <p className="sheet-line"><span>directed by</span> {d.director}</p>}
-          {d?.cast?.length > 0 && (
-            <p className="sheet-line"><span>with</span> {d.cast.map((c) => c.name).join(', ')}</p>
-          )}
-          {d?.tracks?.length > 0 && (
-            <ol className="tracks">
-              {d.tracks.map((t) => (
-                <li key={t.n}><span className="n">{t.n}</span>{t.title}{t.length && <span className="len">{t.length}</span>}</li>
-              ))}
-            </ol>
-          )}
-          {!d && !failed && row.external_id && <ul className="results skeleton" aria-hidden="true"><li /><li /></ul>}
-          {!d && (failed || !row.external_id) && <p className="hint">no extra details for this one</p>}
-          {row.note && <p className="note">{row.note}</p>}
-
-          <ol className="trail">
-            {trail.map((ev) => (
-              <li key={ev.id} className={ev.event}>
-                {TRAIL[ev.event](who(ev.actor), row)}
-                <span className="when">{timeAgo(ev.at)}</span>
-              </li>
-            ))}
-          </ol>
-
-          <div className="actions">
-            {row.status === 'imported' && row.play_url ? (
-              <a className="primary" href={row.play_url} target="_blank" rel="noreferrer">{READY[row.type]}, play it</a>
-            ) : row.status === 'imported' ? (
-              <span className="stamp imported">{READY[row.type]}</span>
-            ) : isAdmin ? (
-              <>
-                <button className={'btn' + (scanning ? ' busy' : '') + (missed ? ' missed' : '')} disabled={scanning} onClick={onImported}>{scanning ? 'scanning the shelf' : missed ? 'not on the shelf yet' : 'imported'}</button>
-              </>
-            ) : (
-              <span className={'stamp ' + row.status}>{row.status === 'grabbed' ? 'grabbing it' : 'on the list'}</span>
-            )}
-            {canPull && (pulling
-              ? <><button className="btn pull sure" onClick={onPull}>sure? take it off the list</button><button className="link pull" onClick={onKeep}>keep it</button></>
-              : <button className="link pull" onClick={onAskPull}>nevermind</button>)}
-          </div>
-        </div>
-      </section>
-    </div>
-  )
-}
+const NO_RESULTS = { candidates: [], owned: [] }
 
 function AddForm({ user, type, listed, onDone }) {
   const [q, setQ] = useState('')
@@ -847,7 +751,7 @@ function AddForm({ user, type, listed, onDone }) {
 
   useEffect(() => {
     clearTimeout(timer.current)
-    if (q.trim().length < 2) return setResults({ candidates: [], owned: [] })
+    if (q.trim().length < 2) return
     timer.current = setTimeout(async () => {
       setLooking(true)
       const { data } = await supabase.functions.invoke('lookup', { body: { q: q.trim(), type } })
@@ -884,7 +788,8 @@ function AddForm({ user, type, listed, onDone }) {
     toastTimer.current = setTimeout(() => setToast(null), 2200)
   }
 
-  const noMatches = !looking && q.trim().length >= 2 && results.candidates.length === 0
+  const shown = q.trim().length < 2 ? NO_RESULTS : results
+  const noMatches = !looking && q.trim().length >= 2 && shown.candidates.length === 0
 
   return (
     <form onSubmit={(e) => { e.preventDefault(); if (noMatches) add({ title: q.trim() }) }} className={'stub stub-form tear' + (busy ? ' adding' : '')}>
@@ -902,10 +807,10 @@ function AddForm({ user, type, listed, onDone }) {
         <button type="button" className="link tiny" onClick={() => setShowNote(true)}>add a note</button>
       )}
 
-      {results.owned.length > 0 && (
+      {shown.owned.length > 0 && (
         <div className="owned">
           <div>already on the shelf</div>
-          {results.owned.map((o) => (
+          {shown.owned.map((o) => (
             <a key={o.play_url} href={o.play_url} target="_blank" rel="noreferrer">
               {o.title}{o.year ? ` (${o.year})` : ''}{o.artist ? `, ${o.artist}` : ''}, play it
             </a>
@@ -919,11 +824,11 @@ function AddForm({ user, type, listed, onDone }) {
         </ul>
       )}
 
-      {!looking && results.candidates.length > 0 && (
+      {!looking && shown.candidates.length > 0 && (
         <>
           <p className="hint">tap one to add it</p>
           <ul className="results">
-            {results.candidates.map((c, i) => (
+            {shown.candidates.map((c, i) => (
               <li key={c.external_id} style={{ '--i': i }} className={listed.has(c.external_id) ? 'listed' : ''}>
                 <button type="button" disabled={busy || listed.has(c.external_id)} onClick={() => add(c)}>
                   {c.poster_url ? <img src={sized(c.poster_url, 120)} alt="" width="36" height="54" loading="lazy" decoding="async" onError={(e) => (e.currentTarget.style.visibility = 'hidden')} /> : <span className="noposter" />}

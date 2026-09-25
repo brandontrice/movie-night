@@ -1,5 +1,6 @@
-import { useEffect, useRef, useState } from 'react'
+import { useEffect, useRef } from 'react'
 import { sized } from './lib/images'
+import { useSlowScan } from './lib/useSlowScan'
 
 const asked = (iso) => new Date(iso).toLocaleDateString(undefined, { month: 'short', day: 'numeric' }).toLowerCase()
 
@@ -20,16 +21,7 @@ export default function LineStub({
   const trayId = `tray-${r.id}`
 
   // scans can take the best part of a minute while jellyfin looks; after a few seconds, say so
-  const [slowFor, setSlowFor] = useState(null)  // which scan went long, so a new scan starts fresh
-  const [scanId, setScanId] = useState(0)
-  useEffect(() => {
-    if (!scanning) return
-    const id = Date.now()
-    const t0 = setTimeout(() => setScanId(id), 0)
-    const t = setTimeout(() => setSlowFor(id), slowAfter)
-    return () => { clearTimeout(t0); clearTimeout(t) }
-  }, [scanning, slowAfter])
-  const slow = scanning && slowFor !== null && slowFor === scanId
+  const slow = useSlowScan(scanning, slowAfter)
 
   // opening: focus the first action and make sure the tray is on screen. it can grow the desktop sidebar past
   // what fits, which un-sticks it and moves it, so wait for that layout before scrolling to the tray

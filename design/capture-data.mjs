@@ -1,11 +1,32 @@
 // Snapshots real data into design/fixture/data.json so every before/after shot renders the same rows.
 // Read-only: one SELECT over ssh for the three tables, then the same edge function calls the app makes.
 // Run from the repo root:  node design/capture-data.mjs
+//   node design/capture-data.mjs --details-only   (top-up: fetch only the missing details, keep the rest of the fixture as is)
 import { execFileSync } from 'node:child_process'
-import { mkdirSync, writeFileSync } from 'node:fs'
+import { mkdirSync, readFileSync, writeFileSync } from 'node:fs'
 
 const VM = 'btrice9595@192.168.1.118'
 const FN = 'http://192.168.1.118:8000/functions/v1'
+
+// top-up: details for every request that could open a sheet (everything waiting, plus requested albums), fetched only
+// where the fixture has none yet. read-only calls to the details function; nothing else in the fixture changes, so
+// earlier before/after comparisons stay valid
+if (process.argv.includes('--details-only')) {
+  const fx = JSON.parse(readFileSync('design/fixture/data.json', 'utf8'))
+  const want = fx.requests.filter((r) => r.external_id && (r.status !== 'imported' || r.type === 'album'))
+  let added = 0
+  for (const r of want) {
+    const key = `${r.type}:${r.external_id}`
+    if (fx.details[key]) continue
+    const res = await fetch(`${FN}/details`, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ type: r.type, external_id: String(r.external_id) }) })
+    fx.details[key] = res.ok ? await res.json() : null
+    console.log(`${key} ${r.title}: ${fx.details[key] ? 'ok' : 'none'}`)
+    added++
+  }
+  writeFileSync('design/fixture/data.json', JSON.stringify(fx, null, 1))
+  console.log(`details topped up: ${added} added, ${Object.keys(fx.details).length} in the fixture`)
+  process.exit(0)
+}
 
 const sql = `select json_build_object(
   'requests', (select coalesce(json_agg(r order by r.created_at desc), '[]') from public.media_requests r),

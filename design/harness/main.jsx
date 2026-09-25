@@ -29,14 +29,17 @@ if (seen === 'never') localStorage.removeItem(SEEN_KEY)
 else localStorage.setItem(SEEN_KEY, new RealDate(NOW - (seen === 'now' ? 0 : parseInt(seen, 10) * DAY)).toISOString())
 
 // ---- HARD RULE: the harness never presses anything that changes or removes data ----
-// nevermind, sure?, imported, sign out, delete: the driver refuses to click them, and a capture-phase listener
-// swallows any click that lands on one anyway and fails the shot. Three layers hold this (see design/README.md):
-// this one, the stub client refusing writes, and shoot.mjs failing any non-GET request at the browser.
-const FORBIDDEN = /\b(nevermind|sure\?|take it off|imported|sign out|delete|withdraw|remove)\b/i
+// sure?, take it off the list, imported, sign out, delete: the driver refuses to click them, and a capture-phase
+// listener swallows any click that lands on one anyway and fails the shot. "nevermind" is allowed: it writes nothing,
+// it only opens the confirm. inside a tray or the sheet's foot, everything but "nevermind" and "keep it" is forbidden
+// (that covers "try again", which re-runs a scan). four layers hold this (see design/README.md): this one, the stub
+// client refusing and recording every write, the shooters failing any run with a recorded write, and the browser
+// failing any non-GET request that leaves the page.
+const FORBIDDEN = /\b(sure\?|take it off|imported|sign out|delete|withdraw|remove)\b/i
 const forbidden = (el) => {
   const b = el?.closest?.('button, a, [role="button"]')
   if (!b) return false
-  if (b.closest('.stub-tray')) return !/keep it/i.test(b.textContent)
+  if (b.closest('.stub-tray, .sheet-actions')) return !/^\s*(nevermind|keep it)\s*$/i.test(b.textContent)
   return FORBIDDEN.test(b.textContent) || b.matches('.pull, .foot *')
 }
 let violation = null
@@ -83,9 +86,6 @@ const dismissGreeting = async () => {
   if (b) { b.click(); await sleep(150) }
 }
 
-const shelfItems = data.shelf?.items ?? []
-const firstOf = (type) => shelfItems.find((i) => i.type === type && (type === 'album' || data.details[`${type}:${i.external_id}`]))
-const lineReq = data.requests.find((r) => r.status !== 'imported' && data.details[`${r.type}:${r.external_id}`])
 
 // each scene: what to do after mount. `shot` is 'full' (the whole page) or 'view' (just the viewport)
 Object.assign(SCENES, {
@@ -94,29 +94,37 @@ Object.assign(SCENES, {
   'feed-quiet':      { shot: 'full', run: async () => { await loaded() } },
   'scrolled':        { shot: 'view', run: async () => { await dismissGreeting(); await loaded(); scrollTo(0, 1400); await sleep(500) } },
   'greeting':        { shot: 'view', run: async () => { await find(() => q('.greet')) } },
-  'sheet-movie':     { shot: 'view', run: async () => { await dismissGreeting(); await click('.shelf .shelf-main', firstOf('movie').title); await find(() => q('.sheet-overview')); await sleep(600) } },
-  'sheet-album':     { shot: 'view', run: async () => { await dismissGreeting(); await shelfFilter('albums'); await click('.shelf .shelf-main', firstOf('album').title); await find(() => q('.sheet .hint, .sheet .tracks')) } },
-  'sheet-request':   { shot: 'view', run: async () => { await dismissGreeting(); await click('.line .stub-main', lineReq.title); await find(() => q('.sheet-overview, .sheet .hint')); await sleep(600) } },
-  'sheet-loading':   { shot: 'view', run: async () => { await dismissGreeting(); await click('.line .stub-main', lineReq.title); await find(() => q('.sheet .skeleton')) } },
   // run by shoot.mjs before every set: each guard has to stop a forbidden action or nothing gets shot
   'selftest':        { shot: 'view', run: async () => {
     await dismissGreeting(); await loaded()
     let refused = false
     await click('.line .stub-more'); await find(() => q('.stub-tray'))
-    try { await click('.stub-tray button', 'nevermind') } catch { refused = true }
-    if (!refused) throw new Error('selftest: driver clicked nevermind')
-    byText('.stub-tray button', 'nevermind').click()           // straight past the driver: the listener must eat it
-    await sleep(100)
-    if (!violation || byText('.stub-tray button', 'sure?')) throw new Error('selftest: click listener let nevermind through')
+    await click('.stub-tray button', 'nevermind')              // allowed: it only opens the confirm
+    await find(() => byText('.stub-tray button', 'sure?'))
+    try { await click('.stub-tray button', 'sure?') } catch { refused = true }
+    if (!refused) throw new Error('selftest: driver pressed sure?')
+    byText('.stub-tray button', 'sure?').click()               // straight past the driver: the listener must eat it
+    await sleep(150)
+    if (!violation || !byText('.stub-tray button', 'sure?') || q('.stub-row.leaving-pulled')) throw new Error('selftest: click listener let sure? through')
     violation = null
+    // the stub client: every write throws and is recorded (the shooters then fail the run on the record)
     const { supabase } = await import('./mock-supabase.js')
-    for (const f of [() => supabase.from('media_requests').delete(), () => supabase.from('media_requests').update({}), () => supabase.auth.signOut()]) {
+    const writes = [
+      () => supabase.from('media_requests').insert({}), () => supabase.from('media_requests').update({}),
+      () => supabase.from('media_requests').delete(), () => supabase.functions.invoke('library-scan', { body: {} }),
+      () => supabase.auth.signOut(),
+    ]
+    for (const f of writes) {
       let threw = false
       try { await f() } catch { threw = true }
       if (!threw) throw new Error('selftest: stub client allowed a write')
     }
-    // browser layer: shoot.mjs must fail this and count exactly one blocked write (TEST-NET address, goes nowhere)
-    await fetch('http://192.0.2.1/harness-selftest', { method: 'POST' }).catch(() => {})
+    if (window.__writes.length !== writes.length) throw new Error(`selftest: ${window.__writes.length} writes recorded, expected ${writes.length}`)
+    // the browser: a write to the database and a call to a writing function must both be failed before they're sent
+    // (192.0.2.1 is a documentation address that goes nowhere even if they weren't; not a browser-banned port, so
+    // every engine's router sees them). the shooters count exactly two blocked writes
+    await fetch('http://192.0.2.1/rest/v1/media_requests', { method: 'POST', body: '{}' }).catch(() => {})
+    await fetch('http://192.0.2.1/functions/v1/library-scan', { method: 'POST', body: '{}' }).catch(() => {})
   } },
   // keyboard focus, no clicks: the ring on paper (a shelf play link) and on night (the request button)
   'focus-paper':     { shot: 'view', run: async () => { await dismissGreeting(); const a = await find(() => q('.shelf .shelf-play')); a.focus({ focusVisible: true }); scrollToBlock('the shelf') } },
@@ -192,6 +200,22 @@ Object.assign(SCENES, {
   'shelf-loading':   { shot: 'view', run: async () => { await find(() => q('.shelf-row.skeleton')); scrollToBlock('the shelf'); await sleep(300) } },
   'shelf-failed':    { shot: 'view', run: async () => { await find(() => q('.shelf-block .case-plaque.error')); scrollToBlock('the shelf'); await sleep(300) } },
   'shelf-empty':     { shot: 'view', run: async () => { await find(() => q('.shelf-block .case-plaque.empty')); scrollToBlock('the shelf'); await sleep(300) } },
+  // d5: the sheet for a movie, a show and an album, opened from the line and from the shelf
+  'sheet-movie-shelf': { shot: 'view', run: async () => { await openFromShelf('Creed II'); await settleSheet() } },
+  'sheet-movie-line':  { shot: 'view', run: async () => { await openFromLine('The Vow'); await settleSheet() } },
+  'sheet-show-shelf':  { shot: 'view', run: async () => { await openFromShelf("Grey's Anatomy", 'shows'); await settleSheet() } },
+  'sheet-show-line':   { shot: 'view', run: async () => { await openFromLine('One Tree Hill'); await settleSheet() } },
+  'sheet-album-shelf': { shot: 'view', run: async () => { await openFromShelf('The Miseducation of Lauryn Hill', 'albums'); await settleSheet() } },
+  'sheet-album-plain': { shot: 'view', run: async () => { await openFromShelf('Illmatic', 'albums'); await settleSheet() } },
+  'sheet-album-line':  { shot: 'view', run: async () => { await openFromLine('The Miseducation of Lauryn Hill'); await settleSheet() } },
+  'sheet-loading':     { shot: 'view', run: async () => { await openFromShelf('Creed II'); await find(() => q('.sheet-skeleton')); await sleep(300) } },
+  'sheet-failed':      { shot: 'view', run: async () => { await openFromShelf('Creed II'); await find(() => q('.sheet-plaque')); await sleep(300) } },
+  // the sheet scrolled to its foot, to show the tracklist end and the pinned actions
+  'sheet-album-end':   { shot: 'view', run: async () => { await openFromShelf('The Miseducation of Lauryn Hill', 'albums'); await settleSheet(); const sh = q('.sheet'); sh.scrollTop = sh.scrollHeight; await sleep(400) } },
+  // the confirm, in the sheet's foot and in the line's tray: opened, left alone for five seconds, measured, backed out
+  // of with "keep it", then opened again for the picture. "sure?" is never pressed
+  'sheet-confirm':     { shot: 'view', run: () => confirmCheck('.sheet-actions', () => openFromLine('One Tree Hill')) },
+  'tray-confirm':      { shot: 'view', run: () => confirmCheck('.stub-tray', async () => { await dismissGreeting(); await loaded(); await click('.line .stub-more'); await find(() => q('.stub-tray')); scrollToBlock('the line') }) },
   'line':        { shot: 'view', run: async () => { await dismissGreeting(); await loaded(); scrollToBlock('the line'); await sleep(300) } },
   'form-empty':      { shot: 'view', run: async () => { await dismissGreeting(); await click('.fab'); scrollTo(0, 0) } },
   'form-results':    { shot: 'view', run: async () => { await dismissGreeting(); await click('.fab'); await type('.stub-form input', 'the notebook'); await find(() => q('.results:not(.skeleton) li')); await sleep(700) } },
@@ -199,7 +223,6 @@ Object.assign(SCENES, {
   'form-album':      { shot: 'view', run: async () => { await dismissGreeting(); await click('.fab'); await click('.picking .chip', 'album'); await type('.stub-form input', 'continuum'); await find(() => q('.results:not(.skeleton) li')); await sleep(700) } },
   'form-nomatch':    { shot: 'view', run: async () => { await dismissGreeting(); await click('.fab'); await type('.stub-form input', 'qxzv plorb'); await find(() => byText('.stub-form .hint', 'no matches')) } },
   'form-loading':    { shot: 'view', run: async () => { await dismissGreeting(); await click('.fab'); await type('.stub-form input', 'the notebook'); await find(() => q('.results.skeleton')) } },
-  'form-added':      { shot: 'view', run: async () => { await dismissGreeting(); await click('.fab'); await type('.stub-form input', 'the notebook'); await click('.results li:not(.listed) button'); await find(() => q('.toast')); await sleep(350) } },
   'shelf-nomatch':   { shot: 'view', run: async () => { await dismissGreeting(); await type('.shelf-search input', 'qxzv plorb'); await find(() => q('.shelf-none')); scrollToBlock('the shelf'); await sleep(300) } },
   'arrival-toast':   { shot: 'view', run: async () => { await dismissGreeting(); await loaded(); await window.__harness.arrive(); await find(() => q('.reel-toast')); await sleep(600) } },
   'loading':         { shot: 'full', run: async () => { await find(() => q('.shelf-row.skeleton')) } },
@@ -233,6 +256,70 @@ async function sidebar(expand, y) {
   const room = innerHeight - 88
   if (stuck && r.bottom > room + 1) throw new Error(`sidebar is sticky but cut off: ends at ${Math.round(r.bottom)}, room to ${room}`)
   window.__note = `sidebar ${stuck ? 'sticks' : 'scrolls with the page'}: ${Math.round(r.height)}px tall, viewport ${innerHeight}px`
+}
+
+// open a sheet from the line (opening a column's "see all" if the title is below the fold of it)
+async function openFromLine(title) {
+  await dismissGreeting(); await loaded()
+  const seeAll = () => [...document.querySelectorAll('.line-col .link.more')].filter((b) => /see all/.test(b.textContent))
+  while (!byText('.line .stub-main', title) && seeAll().length) { seeAll()[0].click(); await sleep(150) }
+  const b = await find(() => byText('.line .stub-main', title))
+  b.scrollIntoView({ block: 'center' }); await sleep(150)
+  await click('.line .stub-main', title)
+  await find(() => q('.sheet'))
+}
+// open a sheet from the shelf, through a tab if given, showing more rows until the title turns up
+async function openFromShelf(title, tab) {
+  await dismissGreeting(); await loaded()
+  if (tab) await shelfFilter(tab)
+  const more = () => byText('.shelf-actions .btn', 'more')
+  while (!byText('.shelf .shelf-main', title) && more()) { more().click(); await sleep(250) }
+  const b = await find(() => byText('.shelf .shelf-main', title))
+  b.scrollIntoView({ block: 'center' }); await sleep(150)
+  await click('.shelf .shelf-main', title)
+  await find(() => q('.sheet'))
+}
+const settleSheet = async () => { await find(() => q('.sheet-fields, .sheet-plaque')); await sleep(800) }
+
+// wcag contrast of an element's text (or border) against the first opaque background behind it
+function contrast(el, prop = 'color') {
+  const rgb = (c) => (c.match(/[\d.]+/g) || []).map(Number)
+  const lum = ([r, g, b]) => { const f = (v) => { v /= 255; return v <= 0.03928 ? v / 12.92 : ((v + 0.055) / 1.055) ** 2.4 }; return 0.2126 * f(r) + 0.7152 * f(g) + 0.0722 * f(b) }
+  let bg = [255, 255, 255]
+  for (let e = prop === 'color' ? el : el.parentElement; e; e = e.parentElement) {
+    const c = rgb(getComputedStyle(e).backgroundColor)
+    if (c.length >= 3 && (c[3] ?? 1) > 0.95) { bg = c; break }
+  }
+  const fg = rgb(getComputedStyle(el)[prop === 'color' ? 'color' : 'borderTopColor'])
+  const [hi, lo] = [lum(fg), lum(bg)].sort((x, y) => y - x)
+  return Math.round(((hi + 0.05) / (lo + 0.05)) * 100) / 100
+}
+async function confirmCheck(scope, openIt) {
+  await openIt()
+  const btn = (t) => byText(`${scope} button`, t)
+  const nm = await find(() => btn('nevermind'))
+  const nmText = contrast(nm), nmBorder = contrast(nm, 'border')
+  if (nmText < 4.5) throw new Error(`"nevermind" text contrast ${nmText}:1, needs 4.5`)
+  if (nmBorder < 3) throw new Error(`"nevermind" border contrast ${nmBorder}:1, needs 3`)
+  await click(`${scope} button`, 'nevermind')
+  await find(() => btn('sure?'))
+  await sleep(5000)                                          // no timer: it has to still be asking
+  const sure = btn('sure?'), keep = btn('keep it')
+  if (!sure || !keep) throw new Error('the confirm went away on its own within 5 seconds')
+  const report = []
+  for (const [name, b] of [['sure?', sure], ['keep it', keep]]) {
+    const r = b.getBoundingClientRect()
+    const hit = document.elementFromPoint(r.left + r.width / 2, r.top + r.height / 2)
+    if (r.height < 47.5 || r.top < 0 || r.bottom > innerHeight || !(hit === b || b.contains(hit))) throw new Error(`"${name}" is not a reachable 48px target (${Math.round(r.top)}..${Math.round(r.bottom)}, ${Math.round(r.height)}px, under ${hit?.className})`)
+    const c = contrast(b)
+    if (c < 4.5) throw new Error(`"${name}" text contrast ${c}:1, needs 4.5`)
+    report.push(`${name} ${c}:1`)
+  }
+  await click(`${scope} button`, 'keep it')
+  await find(() => (btn('nevermind') && !btn('sure?')) || null)
+  await click(`${scope} button`, 'nevermind')               // again, for the picture
+  await find(() => btn('sure?')); await sleep(300)
+  window.__note = `nevermind ${nmText}:1 (border ${nmBorder}:1); confirm still up after 5s: ${report.join(', ')}; keep it backed out`
 }
 
 // the marquee is sticky, so land the block a little below it rather than under it

@@ -189,20 +189,32 @@ asking.**
 
 `design/` renders the real app on a captured fixture (see `design/README.md`).
 **Hard rule: no harness scene, script or agent ever presses a control that
-changes or removes data**: nevermind, sure?, imported, delete, withdraw, sign
-out, or anything added later that writes. Show those states by other means or
-not at all. This holds at four layers, and `node design/shoot.mjs` runs a
-self-test proving each one before it takes a single picture:
+changes or removes data**: sure?, take it off the list, imported, delete,
+withdraw, sign out, or anything added later that writes. Inside the line's tray
+and the sheet's foot, everything except "nevermind" and "keep it" counts as
+forbidden (that covers "try again", which re-runs a scan). **"nevermind" is
+allowed** (since D5): it writes nothing, it only opens the confirm, so the
+harness may open the confirm to check it, and never presses "sure?". Show
+write states by other means (the stub and case preview pages) or not at all.
+
+This holds at four layers, and both `node design/shoot.mjs` and
+`node design/mobile.mjs` run a self-test proving each one before they take a
+single picture:
 
 1. the scene driver refuses to click a forbidden control;
 2. a capture-phase click listener swallows any click that lands on one anyway
    and fails the shot;
-3. the stub client throws on update, delete, library-scan and sign out;
-4. the shooter fails every non-GET request leaving the page, at the browser.
+3. the stub client throws on **every** write (insert, update, delete, the
+   library-scan and reconcile functions, sign out) and records it, and the
+   shooters **fail the run on any recorded write**;
+4. the browser fails every non-GET request leaving the page before it is sent,
+   and the run fails with it. The self-test fires a database write and a
+   function write at an address that goes nowhere and requires both blocked.
 
 Never point the harness at the live client or a signed-in session, and never
-weaken a guard to get a shot. The one write a scene may make is the stubbed
-insert behind the "added" toast, which never leaves the page.
+weaken a guard to get a shot. There is no write a scene may make: the "added"
+toast scene was retired in D5 (its insert is now refused) and comes back with
+the request flow in D6 by other means.
 
 ---
 
@@ -244,6 +256,13 @@ needs Brandon's go-ahead, a deploy, and the drift check in section 3.
    three), keeping `GET shelf?art=` working for `<img>` tags, which cannot
    send headers (a short-lived signed art URL, or accept the anon key there
    as today).
+3. **Album details from Navidrome for shelf albums.** None of the shelf's 158
+   albums carries a MusicBrainz id (Sep 2026), so the `details` function has
+   nothing to look up and their sheet says "no extra details". Navidrome's
+   Subsonic API already knows each album's tracks, year and track count
+   (`getAlbum?id=`), keyed by the shelf's `library_item_id`. Fix: let
+   `details` (or `shelf`) answer an album by its Navidrome id when there's no
+   MusicBrainz id. A function change, so outside the presentation-only rule.
 
 ---
 
@@ -260,7 +279,7 @@ STOP, then deploy, Brandon's iPhone test, and only then a push.
 | D2 | now showing as lit poster cases | done, `4a0fe66` |
 | D3 | the line as box-office stubs, the "..." tray | done, `eef280e` |
 | D4 | the shelf as the program, grouped by arrival day | done, `000304b` |
-| D5 | the detail sheet | **next, waiting for Brandon to start it** |
+| D5 | the detail sheet | built and committed, **not yet deployed** (waiting on Brandon) |
 | D6 | the request flow, the greeting, toasts | after D5 |
 | D7 | QA pass | after D6 |
 

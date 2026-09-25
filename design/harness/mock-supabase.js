@@ -18,12 +18,14 @@ const session = me ? { user: { id: me.user_id, email: who === 'brandon' ? import
 const never = () => new Promise(() => {})
 // hard rule: nothing here changes or removes data. updates, deletes, scans and sign out throw so a scene that
 // reaches one fails loudly. insert is the one write a scene may make (the added toast) and it stays in this page.
-const readOnly = (what) => { throw new Error(`harness is read-only: refused ${what}`) }
+window.__writes = []
+const readOnly = (what) => { window.__writes.push(what); throw new Error(`harness is read-only: refused ${what}`) }
 const later = (v, ms = 0) => new Promise((r) => setTimeout(() => r(v), ms))
 
 // line=long is a layout stress case, not a picture of the real line: each person's most recent real imported
 // requests are shown as still waiting, so both columns run to a dozen real titles. shot notes say so.
 const lineMode = P.get('line') || 'ok'          // ok | long
+const albumLine = P.get('albumline') === '1'
 // watched=some is a stress case too: jellyfin reports nothing as watched today (the played=false bug), so every third
 // movie or show is marked watched to show the dimmed case and its stamp. shot notes say so.
 const watchedMode = P.get('watched') || 'real'  // real | some
@@ -49,7 +51,8 @@ function longLine(requests) {
 }
 
 const tables = {
-  media_requests: rowsMode === 'empty' ? [] : lineMode === 'long' ? longLine(data.requests) : data.requests,
+  media_requests: rowsMode === 'empty' ? [] : (lineMode === 'long' ? longLine(data.requests) : data.requests)
+    .map((r) => (albumLine && r.type === 'album' ? { ...r, status: 'requested', play_url: null, library_item_id: null, imported_at: null } : r)),
   media_events: rowsMode === 'empty' ? [] : data.events,
   profiles: data.profiles,
 }
@@ -57,7 +60,7 @@ const tables = {
 function query(table) {
   const q = {
     select: () => q, order: () => q, eq: () => q,
-    insert: () => later({ error: null }), update: () => readOnly(`update on ${table}`), delete: () => readOnly(`delete on ${table}`),
+    insert: () => readOnly(`insert on ${table}`), update: () => readOnly(`update on ${table}`), delete: () => readOnly(`delete on ${table}`),
     then: (res, rej) => {
       // rows=slow never answers and rows=fail errors, for the line's loading and error states (profiles still load)
       if (table !== 'profiles' && rowsMode === 'slow') return new Promise(() => {})
@@ -86,7 +89,7 @@ const functions = {
       const hit = data.lookup[`${body.type}:${body.q}`]
       return { data: hit ?? { candidates: [], owned: [] }, error: null }
     }
-    if (name === 'library-scan') readOnly('library-scan')
+    if (name === 'library-scan' || name === 'reconcile') readOnly(`function ${name}`)
     return { data: null, error: new Error(`no fixture for ${name}`) }
   },
 }

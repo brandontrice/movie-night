@@ -42,7 +42,16 @@ export const SCENES = [
   ['feed-quiet', 'scene=feed-quiet&seen=now'],
   ['scrolled', 'scene=scrolled'],
   ['signin', 'scene=signin&as=out'],
-  ['sheet-movie', 'scene=sheet-movie'],
+  ['sheet-movie-shelf', 'scene=sheet-movie-shelf&seen=now'],
+  ['sheet-movie-line', 'scene=sheet-movie-line&seen=now'],
+  ['sheet-show-shelf', 'scene=sheet-show-shelf&seen=now'],
+  ['sheet-show-line', 'scene=sheet-show-line&seen=now'],
+  ['sheet-album-shelf', 'scene=sheet-album-shelf&seen=now'],
+  ['sheet-album-line', 'scene=sheet-album-line&seen=now&albumline=1'],
+  ['sheet-cate', 'scene=sheet-show-line&seen=now&as=cate'],
+  ['sheet-failed', 'scene=sheet-failed&seen=now&details=fail'],
+  ['sheet-confirm', 'scene=sheet-confirm&seen=now'],
+  ['tray-confirm', 'scene=tray-confirm&seen=now'],
   ['form-results', 'scene=form-results'],
   ['empty', 'scene=empty&rows=empty&shelf=empty'],
   ['loading', 'scene=loading&shelf=slow&seen=now'],
@@ -146,6 +155,11 @@ const report = {}
   }
   if (bad.length) { problems.push(`css: heights in bare vh run under safari's toolbar on ios: ${bad.join(' | ')}`); console.log(`!!  css: ${bad.join(' | ')}`) }
   else console.log('ok  css: no bare-vh heights')
+  // the sheet contains its own scroll (the other half of "no body scroll lock"); checked in the css itself, because not
+  // every engine here reports overscroll-behavior back
+  const sheetRules = [...css.matchAll(/([^{}]+)\{([^{}]*)\}/g)].filter(([, sel]) => sel.split(',').some((x) => x.trim() === '.sheet'))
+  if (!sheetRules.some(([, , body]) => /overscroll-behavior(-y)?\s*:\s*contain/.test(body))) { problems.push('css: .sheet has no overscroll-behavior: contain'); console.log('!!  css: .sheet has no overscroll-behavior: contain') }
+  else console.log('ok  css: .sheet contains its own scroll (overscroll-behavior: contain)')
 }
 mkdirSync(OUT, { recursive: true })
 for (const profile of PROFILES) {
@@ -154,7 +168,7 @@ for (const profile of PROFILES) {
   // the read-only guards prove themselves first, on this engine
   {
     const t = await open(browser, profile, 'scene=selftest')
-    if (t.ready !== 'ok' || t.blocked.length !== 1) {
+    if (t.ready !== 'ok' || t.blocked.length !== 2) {
       console.log(`${profile.key}: selftest failed, nothing shot (${t.ready}, blocked ${t.blocked.length})`)
       process.exit(1)
     }
@@ -169,7 +183,9 @@ for (const profile of PROFILES) {
     let m = {}
     try {
       if (ready !== 'ok') fail(ready)
-      if (blocked.length) fail(`blocked a write: ${blocked[0]}`)
+      if (blocked.length) fail(`a write request left the page and was blocked: ${blocked[0]}`)
+      const writes = await page.evaluate(() => window.__writes || [])
+      if (writes.length) fail(`the app attempted a write: ${writes.join(', ')}`)
       await page.screenshot({ path: join(OUT, `${id}.png`) })
       m = await page.evaluate(measure)
       report[id] = m
@@ -270,6 +286,72 @@ for (const profile of PROFILES) {
         await page.waitForTimeout(250)
         if (await page.locator('.greet').count()) fail('tapping "got it" did not close the greeting')
       }
+      // the detail sheet: fits the visible screen, contains its own scroll, never locks the page, and its close and
+      // foot are fully on screen and uncovered (which also proves "+ request" isn't sitting on the foot)
+      if (await page.locator('.sheet').count()) {
+        const sh = await page.evaluate(() => {
+          const s = document.querySelector('.sheet')
+          const r = s.getBoundingClientRect()
+          const cs = getComputedStyle(s)
+          const covered = [...document.querySelectorAll('.sheet-close, .sheet-actions button, .sheet-actions a')].map((b) => {
+            const x = b.getBoundingClientRect()
+            const hit = document.elementFromPoint(x.left + x.width / 2, x.top + x.height / 2)
+            return { label: b.textContent.trim().slice(0, 24), top: Math.round(x.top), bottom: Math.round(x.bottom), h: Math.round(x.height), ok: hit === b || b.contains(hit), under: hit?.className }
+          })
+          return { top: r.top, bottom: r.bottom, overscroll: cs.getPropertyValue('overscroll-behavior-y'), body: getComputedStyle(document.body).overflowY, html: getComputedStyle(document.documentElement).overflowY, covered, fab: !!document.querySelector('.fab') }
+        })
+        if (sh.top < -0.5 || sh.bottom > m.innerHeight + 0.5) fail(`the sheet runs off the screen (${Math.round(sh.top)}..${Math.round(sh.bottom)} in ${m.innerHeight})`)
+        // an engine that doesn't expose overscroll-behavior (this windows webkit build) returns '': the css check covers it
+        if (sh.overscroll && !/contain|none/.test(sh.overscroll)) fail(`the sheet's scroll isn't contained (overscroll-behavior ${sh.overscroll}): reaching its end would scroll the page behind`)
+        if (/hidden|clip/.test(sh.body) || /hidden|clip/.test(sh.html)) fail(`the page is locked while the sheet is open (html ${sh.html}, body ${sh.body})`)
+        for (const b of sh.covered) if (!b.ok || b.top < 0 || b.bottom > m.innerHeight || b.h < 44) fail(`"${b.label}" in the sheet is not a reachable 48px target (${b.top}..${b.bottom}, ${b.h}px, under ${b.under})`)
+        if (sh.fab) fail('"+ request" is on the page while the sheet is open')
+        // android, real touch drags, on a sheet long enough to scroll
+        if (profile.engine === chromium && name === 'sheet-album-shelf') {
+          const cdp = await context.newCDPSession(page)
+          const touch = (type, x, y) => cdp.send('Input.dispatchTouchEvent', { type, touchPoints: type === 'touchEnd' ? [] : [{ x, y }] })
+          const drag = async (x, y, dy) => { await touch('touchStart', x, y); for (let k = 1; k <= 16; k++) await touch('touchMove', x, y + (dy * k) / 16); await touch('touchEnd'); await page.waitForTimeout(700) }
+          const fresh = async () => { await page.reload(); await page.waitForFunction(() => window.__ready, null, { timeout: 30000 }) }
+          // scrolled partway, a downward swipe scrolls the sheet back up and does not close it
+          await page.evaluate(() => { document.querySelector('.sheet').scrollTop = 260 })
+          let r = await page.evaluate(() => { const b = document.querySelector('.sheet').getBoundingClientRect(); return { x: b.left + b.width / 2, y: b.top + b.height / 2 } })
+          await drag(r.x, r.y, 160)
+          const mid = await page.evaluate(() => ({ open: !!document.querySelector('.sheet'), top: document.querySelector('.sheet')?.scrollTop }))
+          if (!mid.open) fail('a downward swipe while the sheet was scrolled closed it (it should only scroll)')
+          else if (!(mid.top < 260)) fail(`a downward swipe while scrolled did not scroll the sheet (scrollTop ${mid.top})`)
+          // at its end, scrolling on doesn't move the page behind (overscroll contained)
+          await fresh()
+          const y0 = await page.evaluate(() => { const s = document.querySelector('.sheet'); s.scrollTop = s.scrollHeight; return scrollY })
+          r = await page.evaluate(() => { const b = document.querySelector('.sheet').getBoundingClientRect(); return { x: b.left + b.width / 2, y: b.top + b.height * 0.6 } })
+          await drag(r.x, r.y, -220)
+          const y1 = await page.evaluate(() => scrollY)
+          if (y1 !== y0) fail(`scrolling past the end of the sheet scrolled the page behind it (${y0} -> ${y1})`)
+          // from the top, a downward swipe closes it
+          await fresh()
+          r = await page.evaluate(() => { const b = document.querySelector('.sheet').getBoundingClientRect(); return { x: b.left + b.width / 2, y: b.top + 40 } })
+          await drag(r.x, r.y, 240)
+          if (await page.locator('.sheet').count()) fail('a downward swipe from the top of the sheet did not close it')
+          report[id].swipe = { scrolledStaysOpen: mid.open, pageStill: y1 === y0 }
+        }
+      }
+
+      // closing the sheet: after a tap nothing is left focused (no row that looks pressed); after a keyboard open,
+      // escape hands focus back to the row that opened it
+      if (name === 'shelf') {
+        await page.reload(); await page.waitForFunction(() => window.__ready, null, { timeout: 30000 })
+        const row = page.locator('.shelf .shelf-main').first()
+        await row.scrollIntoViewIfNeeded()
+        await row.tap(); await page.waitForSelector('.sheet')
+        await page.locator('.sheet-close').tap(); await page.waitForTimeout(300)
+        const afterTap = await page.evaluate(() => ({ cls: document.activeElement?.className || '', visible: document.activeElement?.matches(':focus-visible') }))
+        if (/shelf-main|stub-main|case/.test(afterTap.cls)) fail(`after a tap, closing the sheet left the row focused (${afterTap.cls})`)
+        await row.focus(); await page.keyboard.press('Enter'); await page.waitForSelector('.sheet')
+        await page.keyboard.press('Escape'); await page.waitForTimeout(300)
+        const afterKeys = await page.evaluate(() => document.activeElement?.className || '')
+        if (!/shelf-main/.test(afterKeys)) fail(`after a keyboard open, escape did not hand focus back to the row (focus on "${afterKeys}")`)
+        report[id].focus = { afterTap: afterTap.cls || 'body', afterKeys }
+      }
+
       const STRIPS = { shelf: '.shelf-tabs', 'feed-quiet': '.cases:not(.wall)' }
       if (STRIPS[name]) {
         const sel = STRIPS[name]

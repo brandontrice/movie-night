@@ -27,3 +27,9 @@ export function dayLabel(iso) {
   if (days < 7) return new Date(iso).toLocaleDateString(undefined, { weekday: 'long' }).toLowerCase()
   return new Date(iso).toLocaleDateString(undefined, { month: 'short', day: 'numeric' }).toLowerCase()
 }
+
+// a short lowercase date for trails and stamps: "sep 7"
+export const dateShort = (iso) => new Date(iso).toLocaleDateString(undefined, { month: 'short', day: 'numeric' }).toLowerCase()
+
+// the time of day, for rows that already sit under a day heading: "1:28 pm"
+export const timeOfDay = (iso) => new Date(iso).toLocaleTimeString(undefined, { hour: 'numeric', minute: '2-digit' }).toLowerCase()
