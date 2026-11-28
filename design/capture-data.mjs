@@ -5,8 +5,8 @@
 import { execFileSync } from 'node:child_process'
 import { mkdirSync, readFileSync, writeFileSync } from 'node:fs'
 
-const VM = 'btrice9595@192.168.1.118'
-const FN = 'http://192.168.1.118:8000/functions/v1'
+const VM = 'btrice9595@192.168.0.12'
+const FN = 'http://192.168.0.12:8000/functions/v1'
 
 // top-up: details for every request that could open a sheet (everything waiting, plus requested albums), fetched only
 // where the fixture has none yet. read-only calls to the details function; nothing else in the fixture changes, so

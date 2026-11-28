@@ -8,10 +8,10 @@
 import { execFileSync, execSync } from 'node:child_process'
 import { readdirSync, writeFileSync } from 'node:fs'
 
-const HOST = 'btrice9595@192.168.1.118'
+const HOST = 'btrice9595@192.168.0.12'
 const SITE = '/home/btrice9595/movie-night'
 const RELEASES = '/home/btrice9595/movie-night-releases'
-const URL = 'http://192.168.1.118:8081/'
+const URL = 'http://192.168.0.12:8081/'
 const KEEP = 3
 
 const ssh = (script) => execFileSync('ssh', ['-o', 'BatchMode=yes', HOST, 'bash -se'], { input: `set -euo pipefail\n${script}` }).toString().trim()

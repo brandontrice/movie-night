@@ -9,7 +9,7 @@ Navidrome for music); the app notices and says so. It runs on a database that
 
 ## 1. The shared database: the one thing that will hurt someone
 
-One self-hosted Supabase instance on VM 102 (`btrice9595@192.168.1.118`) backs
+One self-hosted Supabase instance on VM 102 (`btrice9595@192.168.0.12`) backs
 **three** apps:
 
 | App | Served at | Owner |
@@ -32,7 +32,7 @@ Rules, not negotiable without Brandon saying so explicitly, per instance:
 4. Reading the schema is fine and often necessary:
 
 ```bash
-ssh btrice9595@192.168.1.118 "docker exec -i supabase-db psql -U postgres -d postgres" <<'EOF'
+ssh btrice9595@192.168.0.12 "docker exec -i supabase-db psql -U postgres -d postgres" <<'EOF'
 \d public.media_requests
 EOF
 ```
@@ -103,7 +103,7 @@ commit:
 ```bash
 npm run deploy                 # build, upload, switch, verify, prune
 npm run deploy -- --rollback   # back to the previous release
-curl -s http://192.168.1.118:8081/release.txt
+curl -s http://192.168.0.12:8081/release.txt
 ```
 
 `scripts/deploy.mjs` builds, uploads `dist/` into a fresh
@@ -129,8 +129,8 @@ Brandon runs those commands himself.
 at `~/supabase/docker/volumes/functions/<name>/index.ts`.
 
 ```bash
-scp supabase-functions/<name>/index.ts btrice9595@192.168.1.118:~/supabase/docker/volumes/functions/<name>/index.ts
-ssh btrice9595@192.168.1.118 "cd ~/supabase/docker && docker compose restart functions"
+scp supabase-functions/<name>/index.ts btrice9595@192.168.0.12:~/supabase/docker/volumes/functions/<name>/index.ts
+ssh btrice9595@192.168.0.12 "cd ~/supabase/docker && docker compose restart functions"
 ```
 
 **Never edit a function in place on the VM.** If it happens anyway, copy it back
@@ -138,7 +138,7 @@ into the repo and commit it the same session. Check for drift read-only:
 
 ```bash
 for f in reconcile shelf library-scan lookup details; do
-  ssh btrice9595@192.168.1.118 "cat ~/supabase/docker/volumes/functions/$f/index.ts" \
+  ssh btrice9595@192.168.0.12 "cat ~/supabase/docker/volumes/functions/$f/index.ts" \
     | diff -u supabase-functions/$f/index.ts - && echo "$f identical"
 done
 ```
