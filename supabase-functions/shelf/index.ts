@@ -1,6 +1,8 @@
 // shelf: what's actually on the servers.
 // POST {}                 -> { items: [...] }  newest first, movies + shows from Jellyfin, albums from Navidrome
-// GET  ?art=<albumId>     -> image bytes (Navidrome cover art, proxied so credentials stay server-side)
+//                            needs a signed-in user
+// GET  ?art=<signed id>   -> image bytes (Navidrome cover art, proxied so credentials stay server-side)
+//                            needs an id signed by the POST above
 
 const cors = {
   'Access-Control-Allow-Origin': '*',
@@ -58,19 +60,66 @@ async function navidromeAlbums() {
   if (!r.ok) return []
   const data = await r.json()
   const albums = data?.['subsonic-response']?.albumList2?.album ?? []
-  return albums.map((a: any) => ({
+  return Promise.all(albums.map(async (a: any) => ({
     key: `nd:${a.id}`,
     type: 'album',
     title: a.name,
     year: a.year ?? null,
     artist: a.artist ?? null,
-    poster_url: `art:${a.id}`, // the app turns this into a URL on this function
+    poster_url: `art:${await signArt(a.id)}`, // signed; the app turns this into a URL on this function
     play_url: `${NAVIDROME_URL}/app/#/album/${a.id}/show`,
     added_at: a.created ?? null,
     external_id: a.musicBrainzId ?? null,
     library_item_id: a.id,
     played: null,
-  }))
+  })))
+}
+
+// The gateway runs with VERIFY_JWT off and the anon key ships in the app bundle, so the function checks for a
+// signed-in user itself: ask GoTrue who the bearer token belongs to (same check as the kitchen's write-up).
+// The anon and service-role keys have no user behind them and are refused. Anonymous sign-ins are refused too.
+async function getUser(req: Request) {
+  const auth = req.headers.get('authorization') ?? ''
+  if (!/^bearer\s+\S+$/i.test(auth)) return null
+  const r = await fetch(`${Deno.env.get('SUPABASE_URL')}/auth/v1/user`, {
+    headers: { authorization: auth, apikey: Deno.env.get('SUPABASE_ANON_KEY') ?? '' },
+  })
+  if (!r.ok) return null
+  const user = await r.json()
+  return user?.id && user.role === 'authenticated' && user.is_anonymous !== true ? user : null
+}
+
+// Cover art is loaded by <img>, which can't send a token. So the signed-in POST hands out album ids with an expiry
+// and a signature on them (<id>~<expiry>~<signature>), and the GET only answers one of those. The key is derived from
+// the service key, so there's no extra secret to manage, and without one nothing is signed and nothing verifies.
+const DAY = 24 * 3600
+const encoder = new TextEncoder()
+let artKeyPromise: Promise<CryptoKey> | null = null
+function artKey() {
+  return (artKeyPromise ??= (async () => {
+    const secret = Deno.env.get('SUPABASE_SERVICE_ROLE_KEY') ?? ''
+    if (!secret) throw new Error('no art signing key')
+    const alg = { name: 'HMAC', hash: 'SHA-256' }
+    const base = await crypto.subtle.importKey('raw', encoder.encode(secret), alg, false, ['sign'])
+    const derived = await crypto.subtle.sign('HMAC', base, encoder.encode('movie-night shelf art v1'))
+    return crypto.subtle.importKey('raw', derived, alg, false, ['sign', 'verify'])
+  })())
+}
+
+async function signArt(id: string) {
+  // good for one to two days, and the same all day so the browser can reuse what it already has
+  const exp = (Math.floor(Date.now() / 1000 / DAY) + 2) * DAY
+  const sig = new Uint8Array(await crypto.subtle.sign('HMAC', await artKey(), encoder.encode(`${id}~${exp}`)))
+  return `${id}~${exp}~${Array.from(sig).map((b) => b.toString(16).padStart(2, '0')).join('')}`
+}
+
+// the album id if the signature is ours and hasn't expired, else null
+async function verifyArt(signed: string) {
+  const m = /^(.+)~(\d{1,12})~([0-9a-f]{64})$/.exec(signed)
+  if (!m || Number(m[2]) * 1000 <= Date.now()) return null
+  const sig = Uint8Array.from(m[3].match(/../g)!, (h) => parseInt(h, 16))
+  const ok = await crypto.subtle.verify('HMAC', await artKey(), sig, encoder.encode(`${m[1]}~${m[2]}`))
+  return ok ? m[1] : null
 }
 
 Deno.serve(async (req) => {
@@ -80,14 +129,18 @@ Deno.serve(async (req) => {
   // cover art proxy
   const art = url.searchParams.get('art')
   if (req.method === 'GET' && art) {
-    const r = await fetch(subsonicUrl('getCoverArt', { id: art, size: '450' }))
+    const id = await verifyArt(art).catch(() => null)
+    if (!id) return json({ error: 'not signed in' }, 401)
+    const r = await fetch(subsonicUrl('getCoverArt', { id, size: '450' }))
     if (!r.ok) return new Response('no art', { status: 404, headers: cors })
     return new Response(r.body, {
-      headers: { ...cors, 'Content-Type': r.headers.get('Content-Type') ?? 'image/jpeg', 'Cache-Control': 'public, max-age=86400' },
+      headers: { ...cors, 'Content-Type': r.headers.get('Content-Type') ?? 'image/jpeg', 'Cache-Control': 'private, max-age=86400' },
     })
   }
 
   try {
+    if (!(await getUser(req))) return json({ error: 'not signed in' }, 401)
+
     const [jf, nd] = await Promise.all([jellyfinItems(), navidromeAlbums()])
     const items = [...jf, ...nd].sort((a, b) => (b.added_at ?? '').localeCompare(a.added_at ?? ''))
     return json({ items })

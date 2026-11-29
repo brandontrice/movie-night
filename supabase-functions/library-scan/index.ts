@@ -56,7 +56,7 @@ function rest(path: string, auth: string, init: RequestInit = {}) {
 async function findJellyfin(title: string, year: number | null, type: string, ext: string | null) {
   const kinds = type === 'show' ? 'Series' : 'Movie'
   // the whole library, not a searchTerm query: ids are the reliable key and a title search can miss on punctuation
-  const u = `${JELLYFIN_URL}/Users/${Deno.env.get('JELLYFIN_USER_ID')}/Items?IncludeItemTypes=${kinds}&Recursive=true&Limit=2000&Fields=ProductionYear,ProviderIds`
+  const u = `${JELLYFIN_URL}/Users/${encodeURIComponent(Deno.env.get('JELLYFIN_USER_ID') ?? '')}/Items?IncludeItemTypes=${kinds}&Recursive=true&Limit=2000&Fields=ProductionYear,ProviderIds`
   const r = await fetch(u, { headers: jellyfinHeaders })
   if (!r.ok) return null
   const items = (await r.json()).Items ?? []
@@ -64,7 +64,7 @@ async function findJellyfin(title: string, year: number | null, type: string, ex
   const hit = ext
     ? items.find((i: any) => i.ProviderIds?.Tmdb && String(i.ProviderIds.Tmdb) === ext)
     : items.find((i: any) => norm(i.Name) === want && (!year || i.ProductionYear === year))
-  return hit ? { id: hit.Id, play_url: `${JELLYFIN_URL}/web/index.html#/details?id=${hit.Id}` } : null
+  return hit ? { id: hit.Id, play_url: `${JELLYFIN_URL}/web/index.html#/details?id=${encodeURIComponent(hit.Id)}` } : null
 }
 
 async function findNavidrome(title: string, artist: string | null, ext: string | null) {
@@ -75,7 +75,7 @@ async function findNavidrome(title: string, artist: string | null, ext: string |
   const hit = ext
     ? albums.find((a: any) => a.musicBrainzId === ext)
     : albums.find((a: any) => norm(a.name) === want && (!wantArtist || norm(a.artist).includes(wantArtist)))
-  return hit ? { id: hit.id, play_url: `${NAVIDROME_URL}/app/#/album/${hit.id}/show` } : null
+  return hit ? { id: hit.id, play_url: `${NAVIDROME_URL}/app/#/album/${encodeURIComponent(hit.id)}/show` } : null
 }
 
 async function scanJellyfin() {
@@ -91,16 +91,35 @@ async function scanNavidrome() {
   }
 }
 
+// The gateway runs with VERIFY_JWT off and the anon key ships in the app bundle, so the function checks for a
+// signed-in user itself: ask GoTrue who the bearer token belongs to (same check as the kitchen's write-up).
+// The anon and service-role keys have no user behind them and are refused. Anonymous sign-ins are refused too.
+async function getUser(req: Request) {
+  const auth = req.headers.get('authorization') ?? ''
+  if (!/^bearer\s+\S+$/i.test(auth)) return null
+  const r = await fetch(`${Deno.env.get('SUPABASE_URL')}/auth/v1/user`, {
+    headers: { authorization: auth, apikey: Deno.env.get('SUPABASE_ANON_KEY') ?? '' },
+  })
+  if (!r.ok) return null
+  const user = await r.json()
+  return user?.id && user.role === 'authenticated' && user.is_anonymous !== true ? user : null
+}
+
+const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i
+
 Deno.serve(async (req) => {
   if (req.method === 'OPTIONS') return new Response('ok', { headers: cors })
   const auth = req.headers.get('Authorization') ?? ''
-  if (!auth) return json({ error: 'not signed in' }, 401)
 
   try {
-    const { id } = await req.json()
-    if (!id) return json({ error: 'missing id' }, 400)
+    if (!(await getUser(req))) return json({ error: 'not signed in' }, 401)
 
-    const rowRes = await rest(`media_requests?id=eq.${id}&select=*`, auth)
+    const body = await req.json().catch(() => null)
+    const id = body?.id
+    if (!id) return json({ error: 'missing id' }, 400)
+    if (typeof id !== 'string' || !UUID.test(id)) return json({ error: 'bad id' }, 400)
+
+    const rowRes = await rest(`media_requests?id=eq.${encodeURIComponent(id)}&select=*`, auth)
     const [row] = await rowRes.json()
     if (!row) return json({ error: 'request not found' }, 404)
 
@@ -123,7 +142,7 @@ Deno.serve(async (req) => {
     if (!found) return json({ ok: true, found: false })
 
     const patch = { status: 'imported', play_url: found.play_url, library_item_id: found.id }
-    const up = await rest(`media_requests?id=eq.${id}`, auth, { method: 'PATCH', body: JSON.stringify(patch) })
+    const up = await rest(`media_requests?id=eq.${encodeURIComponent(id)}`, auth, { method: 'PATCH', body: JSON.stringify(patch) })
     if (!up.ok) return json({ error: await up.text() }, 500)
 
     return json({ ok: true, found: true, play_url: found.play_url })

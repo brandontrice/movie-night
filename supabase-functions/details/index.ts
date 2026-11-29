@@ -19,7 +19,7 @@ async function tmdb(path: string) {
 
 async function movieDetails(id: string, type: string) {
   const kind = type === 'show' ? 'tv' : 'movie'
-  const d = await tmdb(`/${kind}/${id}?append_to_response=credits,content_ratings,release_dates&language=en-US`)
+  const d = await tmdb(`/${kind}/${encodeURIComponent(id)}?append_to_response=credits,content_ratings,release_dates&language=en-US`)
   if (!d) return null
   const credits = d.credits ?? {}
   const director =
@@ -53,15 +53,15 @@ async function movieDetails(id: string, type: string) {
 }
 
 async function albumDetails(rgid: string) {
-  const rg = await fetch(`https://musicbrainz.org/ws/2/release-group/${rgid}?inc=artist-credits+genres&fmt=json`, { headers: MB_UA }).then((r) => (r.ok ? r.json() : null))
+  const rg = await fetch(`https://musicbrainz.org/ws/2/release-group/${encodeURIComponent(rgid)}?inc=artist-credits+genres&fmt=json`, { headers: MB_UA }).then((r) => (r.ok ? r.json() : null))
   if (!rg) return null
   // pick one release for the tracklist and label
-  const rel = await fetch(`https://musicbrainz.org/ws/2/release/?release-group=${rgid}&fmt=json&limit=1`, { headers: MB_UA }).then((r) => (r.ok ? r.json() : null))
+  const rel = await fetch(`https://musicbrainz.org/ws/2/release/?release-group=${encodeURIComponent(rgid)}&fmt=json&limit=1`, { headers: MB_UA }).then((r) => (r.ok ? r.json() : null))
   const relId = rel?.releases?.[0]?.id
   let tracks: { n: number; title: string; length: string | null }[] = []
   let label: string | null = null
   if (relId) {
-    const full = await fetch(`https://musicbrainz.org/ws/2/release/${relId}?inc=recordings+labels&fmt=json`, { headers: MB_UA }).then((r) => (r.ok ? r.json() : null))
+    const full = await fetch(`https://musicbrainz.org/ws/2/release/${encodeURIComponent(relId)}?inc=recordings+labels&fmt=json`, { headers: MB_UA }).then((r) => (r.ok ? r.json() : null))
     label = full?.['label-info']?.[0]?.label?.name ?? null
     let n = 0
     for (const m of full?.media ?? []) {
@@ -84,18 +84,44 @@ async function albumDetails(rgid: string) {
     director: rg['artist-credit']?.map((a: any) => a.name).join(', ') ?? null,
     cast: [],
     backdrop_url: null,
-    poster_url: `https://coverartarchive.org/release-group/${rgid}/front-500`,
+    poster_url: `https://coverartarchive.org/release-group/${encodeURIComponent(rgid)}/front-500`,
     tracks,
     label,
   }
 }
 
+// The gateway runs with VERIFY_JWT off and the anon key ships in the app bundle, so the function checks for a
+// signed-in user itself: ask GoTrue who the bearer token belongs to (same check as the kitchen's write-up).
+// The anon and service-role keys have no user behind them and are refused. Anonymous sign-ins are refused too.
+async function getUser(req: Request) {
+  const auth = req.headers.get('authorization') ?? ''
+  if (!/^bearer\s+\S+$/i.test(auth)) return null
+  const r = await fetch(`${Deno.env.get('SUPABASE_URL')}/auth/v1/user`, {
+    headers: { authorization: auth, apikey: Deno.env.get('SUPABASE_ANON_KEY') ?? '' },
+  })
+  if (!r.ok) return null
+  const user = await r.json()
+  return user?.id && user.role === 'authenticated' && user.is_anonymous !== true ? user : null
+}
+
+const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i
+const TMDB_ID = /^[0-9]{1,10}$/
+const TYPES = ['movie', 'show', 'album']
+
 Deno.serve(async (req) => {
   if (req.method === 'OPTIONS') return new Response('ok', { headers: cors })
   try {
-    const { type, external_id } = await req.json()
-    if (!external_id) return json({ error: 'nothing to look up' }, 400)
-    const d = type === 'album' ? await albumDetails(external_id) : await movieDetails(external_id, type)
+    if (!(await getUser(req))) return json({ error: 'not signed in' }, 401)
+
+    const body = await req.json().catch(() => null)
+    const type = body?.type
+    const raw = body?.external_id
+    // the id goes into a tmdb or musicbrainz path, so it has to look like one of theirs
+    const id = typeof raw === 'string' || typeof raw === 'number' ? String(raw) : ''
+    if (!id) return json({ error: 'nothing to look up' }, 400)
+    if (!TYPES.includes(type)) return json({ error: 'unknown type' }, 400)
+    if (!(type === 'album' ? UUID : TMDB_ID).test(id)) return json({ error: 'bad id' }, 400)
+    const d = type === 'album' ? await albumDetails(id) : await movieDetails(id, type)
     return d ? json(d) : json({ error: 'not found' }, 404)
   } catch (e) {
     return json({ error: String(e) }, 500)

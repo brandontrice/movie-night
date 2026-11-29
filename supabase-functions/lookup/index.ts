@@ -92,9 +92,25 @@ async function ownedNavidrome(q: string) {
   }))
 }
 
+// The gateway runs with VERIFY_JWT off and the anon key ships in the app bundle, so the function checks for a
+// signed-in user itself: ask GoTrue who the bearer token belongs to (same check as the kitchen's write-up).
+// The anon and service-role keys have no user behind them and are refused. Anonymous sign-ins are refused too.
+async function getUser(req: Request) {
+  const auth = req.headers.get('authorization') ?? ''
+  if (!/^bearer\s+\S+$/i.test(auth)) return null
+  const r = await fetch(`${Deno.env.get('SUPABASE_URL')}/auth/v1/user`, {
+    headers: { authorization: auth, apikey: Deno.env.get('SUPABASE_ANON_KEY') ?? '' },
+  })
+  if (!r.ok) return null
+  const user = await r.json()
+  return user?.id && user.role === 'authenticated' && user.is_anonymous !== true ? user : null
+}
+
 Deno.serve(async (req) => {
   if (req.method === 'OPTIONS') return new Response('ok', { headers: cors })
   try {
+    if (!(await getUser(req))) return json({ error: 'not signed in' }, 401)
+
     const { q = '', type = 'movie' } = await req.json()
     const query = String(q).trim()
     if (query.length < 2) return json({ candidates: [], owned: [] })
